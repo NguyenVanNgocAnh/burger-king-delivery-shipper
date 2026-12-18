@@ -1,0 +1,477 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Auth & Role Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function userExists(uid) {
+      return exists(userDocPath(uid));
+    }
+
+    function getUserDoc() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    function isNotLocked() {
+      return isSignedIn()
+        && (!userExists(request.auth.uid) || getUserDoc().isLocked != true);
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && userExists(request.auth.uid)
+        && getUserDoc().role == 'admin'
+        && getUserDoc().isLocked != true;
+    }
+
+    function isShipper() {
+      return isSignedIn()
+        && userExists(request.auth.uid)
+        && getUserDoc().role == 'shipper'
+        && getUserDoc().isLocked == false;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Strictly requires authenticated Admin when settings/init does not yet exist.
+    function isInitialSeed() {
+      return isAdmin() && !exists(/databases/$(database)/documents/settings/init);
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Helpers
+    // -------------------------------------------------------------------------
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'isLocked', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'phone', 'role', 'isLocked',
+          'createdAt', 'vehicleType', 'vehiclePlate', 'isOnline', 'lastActiveAt'
+        ])
+        && data.uid == userId
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() <= 200
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && data.role == 'customer'
+        && data.isLocked == false
+        && data.createdAt is string && data.createdAt.size() <= 50;
+    }
+
+    function isValidCustomerProfileUpdate(data, existing) {
+      return data.diff(existing).affectedKeys().hasOnly(['fullName', 'phone'])
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && data.uid == existing.uid
+        && data.role == existing.role
+        && data.isLocked == existing.isLocked
+        && data.email == existing.email
+        && data.createdAt == existing.createdAt;
+    }
+
+    function isValidShipperProfileUpdate(data, existing) {
+      return data.diff(existing).affectedKeys().hasOnly([
+          'fullName', 'phone', 'vehicleType', 'vehiclePlate', 'isOnline', 'lastActiveAt'
+        ])
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 60))
+        && (!('vehiclePlate' in data) || (data.vehiclePlate is string && data.vehiclePlate.size() <= 30))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 50))
+        && data.uid == existing.uid
+        && data.role == existing.role
+        && data.isLocked == existing.isLocked
+        && data.email == existing.email
+        && data.createdAt == existing.createdAt;
+    }
+
+    // Preserves existing customer website checkout compatibility.
+    // Once the website is migrated to the trusted /api/checkout backend endpoint,
+    // client order creation and soldCount/usedCount updates can be disabled here.
+    function isValidCustomerOrderCreate(data) {
+      let rawTotal = data.subtotal + data.shippingFee - data.discountAmount;
+      let expectedTotal = rawTotal < 0 ? 0 : rawTotal;
+      return data.keys().hasAll([
+          'orderCode', 'userId', 'recipientName', 'phone', 'address',
+          'deliveryMethod', 'paymentMethod', 'items', 'subtotal',
+          'shippingFee', 'discountAmount', 'totalAmount', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderCode', 'userId', 'recipientName', 'phone', 'address', 'note',
+          'deliveryMethod', 'paymentMethod', 'paymentNote', 'items', 'subtotal',
+          'shippingFee', 'discountAmount', 'promoCode', 'totalAmount', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.orderCode is string && data.orderCode.size() >= 3 && data.orderCode.size() <= 60
+        && data.userId == request.auth.uid
+        && data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 120
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 30
+        && data.address is string && data.address.size() >= 1 && data.address.size() <= 400
+        && (!('note' in data) || (data.note is string && data.note.size() <= 500))
+        && data.deliveryMethod in ['delivery', 'pickup']
+        && (data.deliveryMethod != 'pickup' || data.shippingFee == 0)
+        && data.paymentMethod in ['COD', 'BANK', 'MOMO', 'VNPAY']
+        && (!('paymentNote' in data) || (data.paymentNote is string && data.paymentNote.size() <= 300))
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 100
+        && data.items[0] is map
+        && data.items[0].productId is string && data.items[0].productId.size() > 0
+        && data.items[0].unitPrice is number && data.items[0].unitPrice >= 0
+        && data.items[0].quantity is int && data.items[0].quantity > 0
+        && data.subtotal is number && data.subtotal > 0
+        && data.shippingFee is number && data.shippingFee >= 0
+        && data.discountAmount is number && data.discountAmount >= 0
+        && data.discountAmount <= data.subtotal
+        && (!('promoCode' in data) || data.promoCode == null || (data.promoCode is string && data.promoCode.size() <= 50))
+        && (data.discountAmount == 0 || (data.get('promoCode', null) is string && data.get('promoCode', '').size() > 0))
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.totalAmount == expectedTotal
+        && data.status == 'pending'
+        && data.createdAt is string && data.createdAt.size() <= 50
+        && data.updatedAt is string && data.updatedAt.size() <= 50;
+    }
+
+    function isValidShipperOrderUpdate(data, existing) {
+      let isActiveAssignedDelivery = existing.deliveryMethod == 'delivery'
+        && existing.status != 'completed'
+        && existing.status != 'cancelled'
+        && existing.get('shipperId', null) == request.auth.uid
+        && data.get('shipperId', null) == existing.get('shipperId', null)
+        && data.userId == existing.userId
+        && data.orderCode == existing.orderCode
+        && data.deliveryMethod == existing.deliveryMethod
+        && data.subtotal == existing.subtotal
+        && data.shippingFee == existing.shippingFee
+        && data.discountAmount == existing.discountAmount
+        && data.totalAmount == existing.totalAmount
+        && data.paymentMethod == existing.paymentMethod
+        && data.items == existing.items
+        && data.recipientName == existing.recipientName
+        && data.phone == existing.phone
+        && data.address == existing.address;
+
+      let notPendingReview = existing.get('deliveryIssueStatus', null) != 'pending_review';
+
+      // Step 1: Shipper explicitly confirms acceptance of an assigned order
+      let toAcceptOrder = notPendingReview
+        && (existing.status == 'confirmed' || existing.status == 'preparing')
+        && existing.get('acceptedAt', null) == null
+        && data.status == existing.status
+        && data.diff(existing).affectedKeys().hasOnly(['acceptedAt', 'updatedAt'])
+        && data.acceptedAt is string && data.acceptedAt.size() > 0 && data.acceptedAt.size() <= 50
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 50;
+
+      // Step 2: After acceptance, shipper confirms pickup and starts delivery
+      let toDelivering = notPendingReview
+        && existing.get('acceptedAt', null) != null
+        && (existing.status == 'confirmed' || existing.status == 'preparing')
+        && data.status == 'delivering'
+        && data.diff(existing).affectedKeys().hasOnly(['status', 'pickedUpAt', 'updatedAt'])
+        && data.pickedUpAt is string && data.pickedUpAt.size() > 0 && data.pickedUpAt.size() <= 50
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 50;
+
+      // Step 3: Shipper marks delivery completed (COD orders require explicit cash collection confirmation)
+      let codFieldsValid = existing.paymentMethod != 'COD'
+        ? data.diff(existing).affectedKeys().hasOnly(['status', 'deliveredAt', 'updatedAt'])
+        : (
+          data.diff(existing).affectedKeys().hasOnly([
+            'status',
+            'deliveredAt',
+            'updatedAt',
+            'codCollectedConfirmed',
+            'codCollectedAmount',
+            'codCollectedAt',
+            'codCollectionNote'
+          ])
+          && data.codCollectedConfirmed == true
+          && data.codCollectedAmount == existing.totalAmount
+          && data.codCollectedAt is string && data.codCollectedAt.size() > 0 && data.codCollectedAt.size() <= 50
+          && (!('codCollectionNote' in data) || (data.codCollectionNote is string && data.codCollectionNote.size() <= 200))
+        );
+
+      let toCompleted = notPendingReview
+        && existing.status == 'delivering'
+        && data.status == 'completed'
+        && codFieldsValid
+        && data.deliveredAt is string && data.deliveredAt.size() > 0 && data.deliveredAt.size() <= 50
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 50;
+
+      // Shippers cannot unilaterally cancel orders; they submit a delivery failure report for Admin review.
+      let toReportFailure = notPendingReview
+        && existing.status in ['confirmed', 'preparing', 'delivering']
+        && data.status == existing.status
+        && data.diff(existing).affectedKeys().hasOnly([
+          'deliveryIssueStatus',
+          'deliveryIssueReason',
+          'deliveryIssueNote',
+          'deliveryIssueReportedAt',
+          'deliveryIssueReportedBy',
+          'updatedAt'
+        ])
+        && data.deliveryIssueStatus == 'pending_review'
+        && data.deliveryIssueReason is string && data.deliveryIssueReason.size() > 0 && data.deliveryIssueReason.size() <= 200
+        && (!('deliveryIssueNote' in data) || (data.deliveryIssueNote is string && data.deliveryIssueNote.size() <= 300))
+        && data.deliveryIssueReportedAt is string && data.deliveryIssueReportedAt.size() > 0 && data.deliveryIssueReportedAt.size() <= 50
+        && data.deliveryIssueReportedBy == request.auth.uid
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 50;
+
+      return isActiveAssignedDelivery && (toAcceptOrder || toDelivering || toCompleted || toReportFailure);
+    }
+
+    function isValidAdminOrderUpdate(data, existing) {
+      let prevShipperId = existing.get('shipperId', null);
+      let nextShipperId = data.get('shipperId', null);
+      let prevIssueStatus = existing.get('deliveryIssueStatus', null);
+      let nextIssueStatus = data.get('deliveryIssueStatus', null);
+
+      let immutableCore = data.userId == existing.userId
+        && data.orderCode == existing.orderCode;
+
+      // Pickup orders and pending/completed/cancelled orders cannot be assigned to a shipper.
+      let noShipperOnPickup = nextShipperId == null
+        || (existing.deliveryMethod == 'delivery' && data.deliveryMethod == 'delivery');
+      let noShipperOnPending = data.status != 'pending' || nextShipperId == null;
+
+      let isAssigningOrChangingShipper = nextShipperId != null && nextShipperId != prevShipperId;
+      let validAssignmentTransition = !isAssigningOrChangingShipper
+        || (
+          existing.status != 'completed'
+          && existing.status != 'cancelled'
+          && data.status in ['confirmed', 'preparing', 'delivering']
+          && nextShipperId is string
+          && isValidId(nextShipperId)
+          && userExists(nextShipperId)
+          && get(userDocPath(nextShipperId)).data.role == 'shipper'
+          && get(userDocPath(nextShipperId)).data.isLocked == false
+        );
+
+      // Delivery issues can only be resolved when currently in pending_review.
+      let isResolvingIssue = nextIssueStatus in ['resolved_reassigned', 'resolved_resumed', 'resolved_cancelled']
+        && nextIssueStatus != prevIssueStatus;
+      let validIssueResolution = !isResolvingIssue
+        || (
+          prevIssueStatus == 'pending_review'
+          && (nextIssueStatus != 'resolved_cancelled' || data.status == 'cancelled')
+          && (nextIssueStatus != 'resolved_reassigned' || nextShipperId != null)
+        );
+
+      return data.status in ['pending', 'confirmed', 'preparing', 'delivering', 'completed', 'cancelled']
+        && (nextIssueStatus == null || nextIssueStatus in ['pending_review', 'resolved_reassigned', 'resolved_resumed', 'resolved_cancelled'])
+        && immutableCore
+        && noShipperOnPickup
+        && noShipperOnPending
+        && validAssignmentTransition
+        && validIssueResolution;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. users: Strict PII & Role Isolation
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && (
+        (isOwner(userId) && isValidUserCreate(request.resource.data, userId))
+        || (isAdmin() && request.resource.data.role in ['customer', 'shipper', 'admin'])
+      );
+      allow update: if isValidId(userId) && (
+        (isAdmin()
+          && request.resource.data.get('uid', userId) == resource.data.get('uid', userId)
+          && request.resource.data.role in ['customer', 'shipper', 'admin']
+          && request.resource.data.isLocked is bool)
+        || (isOwner(userId) && isNotLocked() && !isShipper() && isValidCustomerProfileUpdate(request.resource.data, resource.data))
+        || (isOwner(userId) && isShipper() && isValidShipperProfileUpdate(request.resource.data, resource.data))
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. categories: Public menu read, Admin-only write
+    // -------------------------------------------------------------------------
+    match /categories/{catId} {
+      allow read: if true;
+      allow create: if isValidId(catId) && (isAdmin() || isInitialSeed());
+      allow update, delete: if isValidId(catId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. products: Public menu read; customer checkout only increments soldCount
+    // -------------------------------------------------------------------------
+    match /products/{prodId} {
+      allow read: if true;
+      allow create: if isValidId(prodId) && (isAdmin() || isInitialSeed());
+      allow delete: if isValidId(prodId) && isAdmin();
+      allow update: if isValidId(prodId) && (
+        isAdmin()
+        || (isNotLocked()
+            && resource.data.isActive == true
+            && resource.data.inStock == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['soldCount'])
+            && request.resource.data.soldCount is int
+            && request.resource.data.soldCount > resource.data.get('soldCount', 0)
+            && request.resource.data.soldCount <= resource.data.get('soldCount', 0) + 100)
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. carts: Owner-only (unlocked)
+    // -------------------------------------------------------------------------
+    match /carts/{userId} {
+      allow read, write: if isValidId(userId) && isOwner(userId) && isNotLocked();
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. addresses: Owner-only customer PII protection
+    // -------------------------------------------------------------------------
+    match /addresses/{addrId} {
+      allow get: if isValidId(addrId) && isSignedIn() && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(addrId)
+        && isNotLocked()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.recipientName is string && request.resource.data.recipientName.size() >= 1 && request.resource.data.recipientName.size() <= 120
+        && request.resource.data.phone is string && request.resource.data.phone.size() >= 6 && request.resource.data.phone.size() <= 30
+        && request.resource.data.fullAddress is string && request.resource.data.fullAddress.size() >= 1 && request.resource.data.fullAddress.size() <= 400
+        && request.resource.data.isDefault is bool;
+      allow update: if isValidId(addrId)
+        && isNotLocked()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == resource.data.userId;
+      allow delete: if isValidId(addrId) && isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. orders: Customer own orders, Shipper strictly assigned orders, Admin full dispatch
+    // -------------------------------------------------------------------------
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || (isShipper() && resource.data.get('shipperId', null) == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || (isShipper() && resource.data.shipperId == request.auth.uid);
+
+      allow create: if isValidId(orderId) && (
+        (isAdmin() && request.resource.data.get('shipperId', null) == null)
+        || (isNotLocked() && isValidCustomerOrderCreate(request.resource.data))
+      );
+
+      allow update: if isValidId(orderId) && (
+        (isAdmin() && isValidAdminOrderUpdate(request.resource.data, resource.data))
+        || (isNotLocked()
+            && resource.data.userId == request.auth.uid
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'cancelled'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelReason', 'updatedAt'])
+            && request.resource.data.cancelReason is string
+            && request.resource.data.cancelReason.size() <= 300
+            && request.resource.data.updatedAt is string
+            && request.resource.data.updatedAt.size() <= 50)
+        || (isShipper() && isValidShipperOrderUpdate(request.resource.data, resource.data))
+      );
+
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. promotions: Public read for checkout validation; +1 usedCount on active promo
+    // -------------------------------------------------------------------------
+    match /promotions/{promoId} {
+      allow read: if true;
+      allow create: if isValidId(promoId) && (isAdmin() || isInitialSeed());
+      allow delete: if isValidId(promoId) && isAdmin();
+      allow update: if isValidId(promoId) && (
+        isAdmin()
+        || (isNotLocked()
+            && resource.data.isActive == true
+            && resource.data.usedCount < resource.data.usageLimit
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount'])
+            && request.resource.data.usedCount is int
+            && request.resource.data.usedCount == resource.data.usedCount + 1)
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. reviews: Public product reviews; owner create/update/delete
+    // -------------------------------------------------------------------------
+    match /reviews/{revId} {
+      allow read: if true;
+      allow create: if isValidId(revId)
+        && isNotLocked()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.productId is string && request.resource.data.productId.size() > 0
+        && request.resource.data.userName is string && request.resource.data.userName.size() <= 120
+        && request.resource.data.rating is number && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && request.resource.data.comment is string && request.resource.data.comment.size() <= 1000;
+      allow update: if isValidId(revId) && (
+        isAdmin()
+        || (isNotLocked()
+            && resource.data.userId == request.auth.uid
+            && request.resource.data.userId == resource.data.userId
+            && request.resource.data.productId == resource.data.productId
+            && request.resource.data.rating is number && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+            && request.resource.data.comment is string && request.resource.data.comment.size() <= 1000)
+      );
+      allow delete: if isValidId(revId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. settings: Public store info read; Admin-only write
+    // -------------------------------------------------------------------------
+    match /settings/{settingId} {
+      allow read: if true;
+      allow create: if isValidId(settingId) && (isAdmin() || isInitialSeed());
+      allow update, delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. shipperLocations: Strict Admin & Owning Shipper isolation (never public)
+    // -------------------------------------------------------------------------
+    match /shipperLocations/{shipperId} {
+      allow get: if isValidId(shipperId) && (isAdmin() || (isShipper() && isOwner(shipperId)));
+      allow list: if isAdmin();
+      allow create, update: if isValidId(shipperId)
+        && (isAdmin() || (isShipper() && isOwner(shipperId)))
+        && request.resource.data.lat is number && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+        && request.resource.data.lng is number && request.resource.data.lng >= -180 && request.resource.data.lng <= 180
+        && request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 50;
+      allow delete: if isValidId(shipperId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. notifications: Strict user/admin isolation
+    // -------------------------------------------------------------------------
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, delete: if isValidId(notifId) && isAdmin();
+      allow update: if isValidId(notifId) && (
+        isAdmin()
+        || (isNotLocked()
+            && resource.data.userId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']))
+      );
+    }
+  }
+}

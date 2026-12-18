@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#D62300" />
+  <circle cx="256" cy="256" r="190" fill="#F5EBDC" />
+  <!-- Top Bun -->
+  <path d="M136 218c0-60 54-98 120-98s120 38 120 98H136z" fill="#FF8732" />
+  <!-- Flame Patty / Delivery Stripe -->
+  <rect x="122" y="236" width="268" height="40" rx="20" fill="#502314" />
+  <!-- Cheese / Speed Wing -->
+  <path d="M132 292h248l-28 24H160z" fill="#FF8732" />
+  <!-- Bottom Bun -->
+  <path d="M142 332h228v24c0 22-18 38-42 38H184c-24 0-42-16-42-38v-24z" fill="#D62300" />
+</svg>

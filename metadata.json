@@ -1,0 +1,8 @@
+{
+  "name": "Burger King Delivery Shipper",
+  "description": "Ứng dụng PWA dành cho tài xế giao hàng Burger King Việt Nam kết nối Firebase thời gian thực.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
